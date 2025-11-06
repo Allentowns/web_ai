@@ -1,0 +1,28 @@
+[Unit]
+Description=Next.js Web AI Crawler Service
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory={{PROJECT_DIR}}
+Environment=NODE_ENV=production
+Environment=PORT=3000
+ExecStart=/usr/bin/npm start
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=web-ai
+
+# 资源限制（可根据设备性能调整）
+# MemoryLimit=2G
+# CPUQuota=100%
+
+# 安全设置
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+

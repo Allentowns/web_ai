@@ -43,11 +43,27 @@ function parseKeywords(keywordString: string): string[] {
         .filter(k => k.length > 0);
 }
 
+// 辅助函数：判断URL是否是PDF文件
+function isPdfFile(url: string): boolean {
+    try {
+        const urlObj = new URL(url);
+        const pathname = urlObj.pathname.toLowerCase();
+        return pathname.endsWith('.pdf');
+    } catch {
+        return false;
+    }
+}
+
 // 辅助函数：判断URL是否是媒体资源（图片、视频、音频等）
 function isMediaResource(url: string): boolean {
     try {
         const urlObj = new URL(url);
         const pathname = urlObj.pathname.toLowerCase();
+        
+        // PDF 文件不算媒体资源（会被特殊处理）
+        if (pathname.endsWith('.pdf')) {
+            return false;
+        }
         
         // 常见的媒体资源扩展名
         const mediaExtensions = [
@@ -58,7 +74,7 @@ function isMediaResource(url: string): boolean {
             // 音频
             '.mp3', '.wav', '.ogg', '.aac', '.flac', '.m4a', '.wma',
             // 其他资源
-            '.pdf', '.zip', '.rar', '.7z', '.tar', '.gz',
+           '.zip', '.rar', '.7z', '.tar', '.gz',
             '.exe', '.dmg', '.deb', '.rpm',
             '.css', '.js', '.json', '.xml', '.woff', '.woff2', '.ttf', '.eot',
         ];
@@ -126,13 +142,16 @@ function extractUrls(html: string, baseUrl: string, keyword: string): string[] {
                 absoluteUrl = new URL(urlString, baseUrl).href;
             }
             
-            // 过滤掉媒体资源（图片、视频、音频等）
+            // 过滤掉媒体资源（图片、视频、音频等），但保留PDF文件
             if (isMediaResource(absoluteUrl)) {
                 console.log(`[EXTRACT] Skipped media resource from ${source}: ${absoluteUrl}`);
                 return;
             }
             
             const urlObj = new URL(absoluteUrl);
+            
+            // 检查是否是PDF文件（PDF文件会被添加到集合，但不会在下一层爬取）
+            const isPdf = isPdfFile(absoluteUrl);
 
             // 检查协议
             if (!ALLOWED_PROTOCOLS.includes(urlObj.protocol)) {
@@ -151,7 +170,11 @@ function extractUrls(html: string, baseUrl: string, keyword: string): string[] {
             // 检查URL中是否包含任意关键字（不区分大小写）
             // 使用包含hash的URL进行匹配，以便能匹配到如 #specifications 这样的锚点
             if (matchesAnyKeyword(urlWithHash, keywords)) {
-                console.log(`[EXTRACT] ✅ Matched URL from ${source}: ${urlWithHash}`);
+                if (isPdf) {
+                    console.log(`[EXTRACT] ✅ Matched PDF file from ${source}: ${urlWithHash} (will be added to results but not crawled in next layer)`);
+                } else {
+                    console.log(`[EXTRACT] ✅ Matched URL from ${source}: ${urlWithHash}`);
+                }
                 // 存储包含hash的完整URL（用于显示），但实际爬取时会使用不带hash的URL
                 urls.add(urlWithHash);
             } else {
@@ -693,15 +716,25 @@ export async function POST(request: Request) {
 
             // 准备下一层的URL列表（当前层发现的URL，用于下一层爬取）
             // 移除hash部分，因为hash不会影响服务器返回的内容
+            // 同时过滤掉PDF文件，因为PDF文件只加入结果集，不进行下一层爬取
             if (currentDepth < depth) {
-                currentLayerUrls = Array.from(currentLayerFoundUrls).map(url => {
-                    try {
-                        const urlObj = new URL(url);
-                        return `${urlObj.protocol}//${urlObj.host}${urlObj.pathname}`;
-                    } catch {
-                        return url;
-                    }
-                });
+                currentLayerUrls = Array.from(currentLayerFoundUrls)
+                    .map(url => {
+                        try {
+                            const urlObj = new URL(url);
+                            return `${urlObj.protocol}//${urlObj.host}${urlObj.pathname}`;
+                        } catch {
+                            return url;
+                        }
+                    })
+                    .filter(url => {
+                        // 过滤掉PDF文件（基于不带hash的URL进行检查）
+                        if (isPdfFile(url)) {
+                            console.log(`[CRAWLER] Skipping PDF file for next layer crawl: ${url}`);
+                            return false;
+                        }
+                        return true;
+                    });
             }
         }
 

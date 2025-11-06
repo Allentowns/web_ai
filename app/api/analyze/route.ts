@@ -31,7 +31,7 @@ function sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-// 清理文本：移除控制字符、乱码和特殊字符
+// 清理文本：移除控制字符、乱码和特殊字符，减少不必要的换行以节省token
 function cleanText(text: string): string {
     if (!text) return '';
     
@@ -41,12 +41,17 @@ function cleanText(text: string): string {
     // 移除零宽字符
     cleaned = cleaned.replace(/[\u200B-\u200D\uFEFF]/g, '');
     
-    // 规范化空白字符：多个空格合并为一个，保留换行
+    // 规范化空白字符：多个空格合并为一个
     cleaned = cleaned.replace(/[ \t]+/g, ' ');
-    cleaned = cleaned.replace(/\n{3,}/g, '\n\n');
     
-    // 移除行首行尾空白
-    cleaned = cleaned.split('\n').map(line => line.trim()).join('\n');
+    // 移除行首行尾空白，并移除空行（只包含空白字符的行）
+    cleaned = cleaned.split('\n')
+        .map(line => line.trim())
+        .filter(line => line.length > 0)  // 移除空行
+        .join('\n');
+    
+    // 将多个连续换行减少为单个换行（最多保留一个换行作为段落分隔）
+    cleaned = cleaned.replace(/\n{2,}/g, '\n');
     
     // 移除明显的乱码模式（连续的非ASCII字符但不包含常见的中文、日文、韩文等）
     // 保留常见语言字符：中文、日文、韩文、阿拉伯文、拉丁文等
@@ -120,9 +125,10 @@ async function crawlUrl(url: string): Promise<{
         }
 
         // 如果是PDF URL，使用arraybuffer方式获取
+        // 增加超时时间到30秒，确保大页面有足够时间加载
         const response = await axios.get(url, {
             headers,
-            timeout: 15000,
+            timeout: 30000,  // 增加到30秒，避免超时导致内容不完整
             maxRedirects: 5,
             responseType: isPdf ? 'arraybuffer' : 'text',
             validateStatus: (status) => status < 500, // 接受400-499状态码
@@ -273,13 +279,30 @@ async function crawlUrl(url: string): Promise<{
             // 如果已经是字符串，先转换为Buffer检查
             dataBuffer = Buffer.from(response.data, 'binary');
             html = response.data;
+            
+            // 记录响应大小，用于调试
+            console.log(`[ANALYZE] Received HTML response for ${url}, length: ${html.length} chars`);
         } else if (Buffer.isBuffer(response.data)) {
             dataBuffer = response.data;
             html = response.data.toString('utf-8');
+            console.log(`[ANALYZE] Received buffer response for ${url}, size: ${dataBuffer.length} bytes, converted to ${html.length} chars`);
         } else {
             // 其他类型，尝试转换
             dataBuffer = Buffer.from(JSON.stringify(response.data));
             html = JSON.stringify(response.data);
+            console.warn(`[ANALYZE] Unexpected response type for ${url}, converting to string`);
+        }
+        
+        // 检查HTML内容是否完整（基本的完整性检查）
+        if (html.length < 100) {
+            console.warn(`[ANALYZE] Very short HTML content for ${url} (${html.length} chars), may be incomplete`);
+        }
+        
+        // 检查是否包含基本的HTML结构
+        const hasHtmlTag = html.includes('<html') || html.includes('<HTML');
+        const hasBodyTag = html.includes('<body') || html.includes('<BODY');
+        if (!hasHtmlTag && !hasBodyTag) {
+            console.warn(`[ANALYZE] HTML content for ${url} may not have proper structure (no html/body tags found)`);
         }
         
         // 检测二进制文件（通过检查文件头）
@@ -432,18 +455,20 @@ async function crawlUrl(url: string): Promise<{
             }
         });
 
-        // 提取主要内容（移除script、style等）
+        // 移除script、style等无用标签，但保留body中的所有其他内容
         $('script, style, noscript, iframe, embed, object, svg').remove();
         
-        // 提取文本内容（使用清理函数）
-        const bodyText = safeExtractText($, 'body');
-        const mainContent = safeExtractText($, 'main') || 
-                           safeExtractText($, 'article') || 
-                           safeExtractText($, '.content') || 
-                           safeExtractText($, '#content') || 
-                           bodyText;
+        // 提取body中的所有文本内容（去除HTML标签但保留所有文本信息）
+        // 先获取body元素
+        let bodyElement = $('body');
         
-        // 提取所有链接
+        // 检查body元素是否存在
+        if (bodyElement.length === 0) {
+            console.warn(`[ANALYZE] No body element found for ${url}, using html as fallback`);
+            bodyElement = $('html');
+        }
+        
+        // 提取所有链接（在处理body内容之前先提取）
         const links: string[] = [];
         $('a[href]').each((_, el) => {
             const href = $(el).attr('href');
@@ -459,55 +484,61 @@ async function crawlUrl(url: string): Promise<{
             }
         });
 
-        // 提取结构化内容（清理文本）
-        const headings: string[] = [];
-        $('h1, h2, h3, h4, h5, h6').each((_, el) => {
-            const text = cleanText($(el).text());
-            if (text && text.length > 0) {
-                headings.push(text);
-            }
-        });
-
-        const paragraphs: string[] = [];
-        $('p').each((_, el) => {
-            const text = cleanText($(el).text());
-            if (text && text.length > 10) {
-                paragraphs.push(text);
-            }
-        });
+        // 提取body中的所有文本内容
+        // 使用text()方法会自动去除所有HTML标签，只保留文本内容
+        let bodyText = bodyElement.text() || '';
         
-        // 提取列表内容
-        const listItems: string[] = [];
-        $('li').each((_, el) => {
-            const text = cleanText($(el).text());
-            if (text && text.length > 5) {
-                listItems.push(text);
+        // 记录原始文本长度（清理前）
+        const rawTextLength = bodyText.length;
+        
+        // 如果文本为空或过短，尝试其他提取方法
+        if (bodyText.length === 0 || bodyText.trim().length < 10) {
+            console.warn(`[ANALYZE] Empty or very short body text for ${url} (length: ${bodyText.length}), trying alternative extraction`);
+            // 尝试直接从html提取
+            const htmlText = $('html').text() || '';
+            if (htmlText.length > bodyText.length) {
+                bodyText = htmlText;
+                console.log(`[ANALYZE] Using html text instead, length: ${htmlText.length}`);
             }
-        });
-
-        // 提取表格内容（保留表格结构）
-        const tableData: string[] = [];
-        $('table').each((_, tableEl) => {
-            const tableRows: string[] = [];
-            $(tableEl).find('tr').each((_, rowEl) => {
-                const cells: string[] = [];
-                $(rowEl).find('td, th').each((_, cellEl) => {
-                    const cellText = cleanText($(cellEl).text());
-                    if (cellText && cellText.length > 0) {
-                        cells.push(cellText);
+            
+            // 如果还是空或很短，尝试提取所有可见文本元素
+            if (bodyText.length < 100) {
+                const allTextParts: string[] = [];
+                $('*').each((_, el) => {
+                    const text = $(el).text();
+                    if (text && text.trim().length > 0) {
+                        // 避免重复添加（如果父元素已经包含子元素的文本）
+                        const $el = $(el);
+                        const hasChildren = $el.children().length > 0;
+                        if (!hasChildren || text.length > 50) {
+                            allTextParts.push(text.trim());
+                        }
                     }
                 });
-                if (cells.length > 0) {
-                    // 使用制表符分隔单元格，保持表格结构
-                    tableRows.push(cells.join('\t'));
+                if (allTextParts.length > 0) {
+                    bodyText = allTextParts.join(' ');
+                    console.log(`[ANALYZE] Using alternative extraction method, found ${allTextParts.length} text parts`);
                 }
-            });
-            if (tableRows.length > 0) {
-                tableData.push(...tableRows);
             }
-        });
+        }
+        
+        // 清理文本内容
+        const cleanedBodyText = cleanText(bodyText);
+        const cleanedTextLength = cleanedBodyText.length;
+        
+        // 记录文本提取信息（用于调试）
+        console.log(`[ANALYZE] URL: ${url}`);
+        console.log(`[ANALYZE] Raw text length: ${rawTextLength}, Cleaned text length: ${cleanedTextLength}`);
+        if (rawTextLength > 0 && cleanedTextLength < rawTextLength * 0.5) {
+            console.warn(`[ANALYZE] Significant text reduction for ${url}: ${rawTextLength} -> ${cleanedTextLength} (${((1 - cleanedTextLength/rawTextLength) * 100).toFixed(1)}% reduction)`);
+        }
+        if (cleanedTextLength === 0) {
+            console.error(`[ANALYZE] No text extracted for ${url}! This may indicate a problem.`);
+        }
+        
+        bodyText = cleanedBodyText;
 
-        // 组合内容（确保所有文本都已清理）
+        // 组合内容（尽可能多地保留完整信息）
         const contentParts: string[] = [
             `标题: ${title}`,
             '',
@@ -516,51 +547,24 @@ async function crawlUrl(url: string): Promise<{
                 .filter(([k, v]) => k && v && v.length > 0)
                 .map(([k, v]) => `${k}: ${v}`),
             '',
+            '=== 网页完整内容（Body）===',
+            bodyText,
+            '',
         ];
-        
-        if (headings.length > 0) {
-            contentParts.push('=== 标题层级 ===');
-            contentParts.push(...headings.slice(0, 30).map((h, i) => `${i + 1}. ${h}`));
-            contentParts.push('');
-        }
-        
-        if (paragraphs.length > 0) {
-            contentParts.push('=== 段落内容 ===');
-            contentParts.push(...paragraphs.slice(0, 50).map((p, i) => `${i + 1}. ${p}`));
-            contentParts.push('');
-        }
-        
-        if (listItems.length > 0) {
-            contentParts.push('=== 列表内容 ===');
-            contentParts.push(...listItems.slice(0, 30).map((li, i) => `${i + 1}. ${li}`));
-            contentParts.push('');
-        }
-        
-        if (tableData.length > 0) {
-            contentParts.push('=== 表格内容 ===');
-            // 表格数据使用制表符分隔，可以直接导入Excel
-            contentParts.push(...tableData.slice(0, 100)); // 限制最多100行
-            contentParts.push('');
-        }
-        
-        // 清理后的主要内容（限制长度）
-        const cleanedMainContent = cleanText(mainContent);
-        if (cleanedMainContent.length > 0) {
-            contentParts.push('=== 主要文本内容 ===');
-            contentParts.push(cleanedMainContent.substring(0, 5000));
-            contentParts.push('');
-        }
         
         if (links.length > 0) {
             contentParts.push('=== 链接列表（前100个）===');
             contentParts.push(...links.slice(0, 100).map((link, i) => `${i + 1}. ${link}`));
+            contentParts.push('');
         }
-        
-        // 最终清理：移除空行和确保格式正确
+
+        // 最终清理：移除过多的连续空行和确保格式正确，减少token消耗
         const finalContent = contentParts
-            .filter(part => part !== null && part !== undefined)
+            .filter(part => part !== null && part !== undefined && part !== '')
             .join('\n')
-            .replace(/\n{4,}/g, '\n\n\n'); // 最多3个连续换行
+            .replace(/\n{3,}/g, '\n\n')  // 多个连续换行减少为最多2个
+            .replace(/\n{2,}/g, '\n')   // 最终只保留单个换行，减少token
+            .trim();
 
         return {
             url,
@@ -702,9 +706,60 @@ export async function POST(request: Request) {
 
         // 并发爬取，但限制并发数
         const batchSize = 5;
+        const minWaitTime = 5000; // 最短等待时间：5秒
         for (let i = 0; i < urlsToProcess.length; i += batchSize) {
             const batch = urlsToProcess.slice(i, i + batchSize);
-            const batchResults = await Promise.all(batch.map(url => crawlUrl(url)));
+            const batchNumber = Math.floor(i / batchSize) + 1;
+            const totalBatches = Math.ceil(urlsToProcess.length / batchSize);
+            
+            console.log(`[ANALYZE] Processing batch ${batchNumber}/${totalBatches} with ${batch.length} URLs:`, batch);
+            
+            // 启动所有爬取任务（立即开始执行）
+            const crawlPromises = batch.map((url, index) => {
+                console.log(`[ANALYZE] Starting crawl for URL ${index + 1}/${batch.length}: ${url}`);
+                return crawlUrl(url).then(result => {
+                    const contentLength = result.content.length;
+                    console.log(`[ANALYZE] Completed crawl for ${url}, content length: ${contentLength} chars`);
+                    if (contentLength < 100) {
+                        console.warn(`[ANALYZE] Warning: Very short content for ${url} (${contentLength} chars)`);
+                    }
+                    return result;
+                }).catch(error => {
+                    console.error(`[ANALYZE] Error crawling ${url}:`, error);
+                    return {
+                        url,
+                        title: '爬取失败',
+                        content: `错误: ${error instanceof Error ? error.message : '未知错误'}`,
+                        links: [],
+                        metadata: {},
+                    };
+                });
+            });
+            
+            // 创建最小等待时间的Promise
+            const minWaitPromise = sleep(minWaitTime);
+            
+            // 同时等待所有爬取任务完成和最小等待时间
+            // Promise.all 会等待所有Promise完成，取最长时间
+            const startTime = Date.now();
+            const [batchResults] = await Promise.all([
+                Promise.all(crawlPromises),  // 等待所有爬取完成
+                minWaitPromise               // 等待至少5秒
+            ]);
+            const elapsedTime = Date.now() - startTime;
+            
+            console.log(`[ANALYZE] Batch ${batchNumber} completed in ${elapsedTime}ms`);
+            
+            // 验证结果完整性
+            batchResults.forEach((result, index) => {
+                if (!result || !result.content) {
+                    console.error(`[ANALYZE] Invalid result for URL ${batch[index]}:`, result);
+                } else if (result.content.length < 50) {
+                    console.warn(`[ANALYZE] Short content for URL ${batch[index]}: ${result.content.length} chars`);
+                }
+            });
+            
+            // 获取爬取结果
             urlData.push(...batchResults);
         }
 
@@ -712,10 +767,8 @@ export async function POST(request: Request) {
         const txtDocument = generateTxtDocument(urlData);
 
         // 步骤3: 调用OpenAI API
-        // 如果内容太长，截取前30000字符（保留足够的信息）
-        const contentForAI = txtDocument.length > 30000 
-            ? txtDocument.substring(0, 30000) + '\n\n[内容已截断...]'
-            : txtDocument;
+        // 不做任何截断，直接使用全部内容
+        const contentForAI = txtDocument;
 
         console.log(`[ANALYZE] Calling OpenAI API with content length: ${contentForAI.length}`);
         const aiAnalysis = await callOpenAI(apiKey, prompt, contentForAI);
